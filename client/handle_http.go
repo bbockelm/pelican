@@ -408,6 +408,7 @@ type (
 		prestageAPISupport map[string]bool // Lookup table for caches that support the Pelican prestage API (key: host)
 		prestageAPIMutex   sync.RWMutex    // Protects the prestageAPISupport map
 		scheduler          *TagScheduler   // Optional fair-scheduler; when set, admits before te.files
+		fileRedirects      *fileRedirector // What this engine needs to follow file:// redirects
 	}
 
 	TransferCallbackFunc = func(path string, downloaded int64, totalSize int64, completed bool)
@@ -434,6 +435,9 @@ type (
 		results           chan *TransferResults
 		finalResults      chan TransferResults
 		setupResults      sync.Once
+
+		// The client's options, which each of its transfer jobs starts from.
+		options []TransferOption
 	}
 
 	TransferOption                              = option.Interface
@@ -1009,6 +1013,7 @@ func NewTransferEngine(ctx context.Context, opts ...TransferEngineOption) (te *T
 		pelicanUrlCache:    pelicanUrlCache,
 		dirRespCache:       NewDirRespCache(5 * time.Minute),
 		prestageAPISupport: make(map[string]bool),
+		fileRedirects:      newFileRedirector(),
 	}
 	for idx := 0; idx < cfg.workerCount; idx++ {
 		egrp.Go(func() error {
@@ -1735,6 +1740,9 @@ func WithRejectCollections(reject bool) TransferOption {
 }
 
 // Create a new client to work with an engine
+//
+// The options apply to every transfer job the client creates, as if each
+// job had been given them first; a job's own options override them.
 func (te *TransferEngine) NewClient(options ...TransferOption) (client *TransferClient, err error) {
 	log.Debugln("Making new clients")
 	id, err := uuid.NewV7()
@@ -1747,6 +1755,7 @@ func (te *TransferEngine) NewClient(options ...TransferOption) (client *Transfer
 		id:      id,
 		results: make(chan *TransferResults),
 		work:    make(chan *TransferJob),
+		options: slices.Clone(options),
 	}
 	client.ctx, client.cancel = context.WithCancel(te.ctx)
 
@@ -1805,6 +1814,7 @@ func (te *TransferEngine) Shutdown() error {
 	if te.scheduler != nil {
 		te.scheduler.Stop()
 	}
+	te.fileRedirects.close()
 	if err != nil && err != context.Canceled {
 		return err
 	}
@@ -2164,6 +2174,12 @@ func uploadTokenOperation() config.TokenOperation {
 // The returned object can be further customized as desired.
 // This function does not "submit" the job for execution.
 func (tc *TransferClient) NewTransferJob(ctx context.Context, remoteUrl *url.URL, localPath string, upload bool, recursive bool, options ...TransferOption) (tj *TransferJob, err error) {
+	// The client's options come first, so that the job's own override them.
+	// Much of what a job reads -- a byte range, in-place writing, checksum
+	// choices, non-interactive token acquisition -- NewClient does not, so
+	// this is what lets a caller give them to NewClient alone.
+	options = append(slices.Clone(tc.options), options...)
+
 	// Checked before anything else, so the refusal costs no discovery or
 	// director round trip.  A recursive download may also be asked for
 	// with the ?recursive query, which the parsed URL keeps.
@@ -3508,14 +3524,39 @@ func sortAttempts(ctx context.Context, path string, attempts []transferAttemptDe
 	// 0 -> pending.
 	// -1 -> error.
 	finished := make(map[int]int)
+	// The first collection verdict and who gave it, so a later contradiction
+	// can name both sides of the disagreement. These only drive the log line;
+	// the verdict acted on is collection.isCollection.
+	answeredBy := -1
+	firstVerdict := false
+	warnedDisagreement := false
 	for ctr := 0; ctr != len(attempts); ctr++ {
 		result := <-headChan
 		// Recorded before the health check below, because the two are
 		// independent: any endpoint that answered the question answers it for
 		// the object as a whole -- they are all describing the same path --
 		// even if that same endpoint turned out not to be usable.
+		//
+		// Whether a path is a collection is a property of the path, so two
+		// endpoints that disagree are not a question to resolve by vote: one
+		// of them is wrong -- stale, or serving something it should not -- and
+		// nothing here can tell which. The merge below still takes the
+		// collection reading, because of what the two mistakes cost: refusing
+		// an object the caller can retry with --recursive, against saving a
+		// directory listing as though it were their file.
 		if result.answeredCollection {
-			collection.answered = true
+			if !collection.answered {
+				collection.answered = true
+				firstVerdict = result.isCollection
+				answeredBy = result.idx
+			} else if firstVerdict != result.isCollection && !warnedDisagreement {
+				warnedDisagreement = true
+				log.Warningf("Object servers disagree about whether %s is a collection: %s says %s, %s says %s. "+
+					"One of them is wrong; refusing the download is the safer reading.",
+					path,
+					attempts[answeredBy].Url.Host, collectionWord(firstVerdict),
+					attempts[result.idx].Url.Host, collectionWord(result.isCollection))
+			}
 			if result.isCollection {
 				collection.isCollection = true
 			}
@@ -3546,6 +3587,11 @@ func sortAttempts(ctx context.Context, path string, attempts []transferAttemptDe
 			// but not while the collection question is still open: the caller
 			// refuses the download if nobody answers it, so silencing the
 			// endpoints that might have is how a good download gets refused.
+			// Note this closes on any answer, including "not a collection",
+			// so an index-0 endpoint that answers first can still cut off an
+			// endpoint that would have called the path a collection. Closing
+			// that window means waiting for every endpoint on every download;
+			// see the discussion on #3964.
 			if result.idx == 0 && result.err == nil && (!wantCollectionInfo || collection.answered) {
 				cancel()
 				// If the first responds successfully, we want to return immediately instead of giving
@@ -4089,6 +4135,22 @@ func downloadObject(transfer *transferFile) (transferResults TransferResults, er
 
 	transferResults.TransferStartTime = transferStartTime
 	transferResults.TransferredBytes = downloaded
+
+	// The file was created empty for this transfer, so it must now hold
+	// exactly what all the attempts received.  Each attempt checks only the
+	// bytes it added; this also catches bytes an attempt wrote but did not
+	// count, which the next attempt's resume would leave inside the file.
+	var sizeErr error
+	if success {
+		sizeErr = verifyFileSize(writeDestination, downloaded, log.Fields{
+			"url": transfer.remoteURL.String(),
+			"job": transfer.job.ID(),
+		})
+		if sizeErr != nil {
+			success = false
+			sizeErr = errors.Wrapf(sizeErr, "failed to verify size of downloaded file (%s) on disk", writeDestination)
+		}
+	}
 	if success {
 		// Clear any previous errors (e.g., from failed prestage attempts)
 		transferResults.Error = nil
@@ -4182,6 +4244,8 @@ func downloadObject(transfer *transferFile) (transferResults TransferResults, er
 				transferResults.Error = verifyErr
 			}
 		}
+	} else if sizeErr != nil {
+		transferResults.Error = sizeErr
 	} else {
 		transferResults.Error = xferErrors
 	}
@@ -4379,6 +4443,19 @@ func parseDigestHeader(header http.Header, fields log.Fields) (result []Checksum
 	return
 }
 
+// regularFileSize is the size of the regular file at path, or 0 when there
+// is none: no path, nothing there yet, or something verifyFileSize skips.
+func regularFileSize(path string) int64 {
+	if path == "" || path == os.DevNull {
+		return 0
+	}
+	fi, err := os.Stat(path)
+	if err != nil || !fi.Mode().IsRegular() {
+		return 0
+	}
+	return fi.Size()
+}
+
 // Verify that a file on disk matches the expected size. We ignore directories
 // and generic stat failures unless the file doesn't exist.
 func verifyFileSize(dest string, expectedSize int64, fields log.Fields) error {
@@ -4545,6 +4622,12 @@ func downloadHTTP(ctx context.Context, te *TransferEngine, callback TransferCall
 	// Negative cache age indicates no Age response header was received
 	cacheAge = -1
 
+	// What dest held before this attempt: the bytes received now are added
+	// to it.  It is not bytesSoFar, which is an offset into the object --
+	// for a byte range, the file starts at the range, not at the object's
+	// first byte.
+	sizeBefore := regularFileSize(dest)
+
 	// Ensure we always invoke the callback at the start and the deferred
 	// function will invoke it at the end.
 	lastUpdate := time.Now()
@@ -4573,8 +4656,13 @@ func downloadHTTP(ctx context.Context, te *TransferEngine, callback TransferCall
 	}
 	// Object transfers are the only requests allowed to follow a file://
 	// redirect, and only when Client.FileRedirectRoots names where.  This is
-	// a no-op (and returns the shared client untouched) otherwise.
-	client = withFileRedirects(client)
+	// a no-op (and returns the shared client untouched) otherwise, including
+	// for a transfer made without an engine.
+	var fileRedirects *fileRedirector
+	if te != nil {
+		fileRedirects = te.fileRedirects
+	}
+	client = fileRedirects.httpClient(client)
 	transferUrl := *transfer.Url
 	if transfer.Url.Scheme == "unix" {
 		transport := config.GetTransport().Clone()
@@ -4631,7 +4719,7 @@ func downloadHTTP(ctx context.Context, te *TransferEngine, callback TransferCall
 	req.Header.Set("X-Pelican-Timeout", headerTimeout.Round(time.Millisecond).String())
 	// Tell the cache which non-HTTP redirect schemes we can follow.  Silence
 	// means "none", which is what keeps the default behavior unchanged.
-	setAcceptRedirectHeader(req)
+	fileRedirects.advertise(req)
 	if bytesSoFar > 0 || byteRangeEnd >= 0 {
 		var rangeHeader string
 		if byteRangeEnd >= 0 {
@@ -5147,8 +5235,8 @@ Loop:
 			return
 		}
 
-		// Second sanity check to verify the file size as it appears on disk.
-		if err = verifyFileSize(dest, totalSize, fields); err != nil {
+		// Second sanity check: what was received is on disk.
+		if err = verifyFileSize(dest, sizeBefore+downloaded, fields); err != nil {
 			err = errors.Wrapf(err, "failed to verify size of downloaded file (%s) on disk", dest)
 			return
 		}
@@ -7121,6 +7209,14 @@ func probeToken(token *tokenGenerator, fedToken TokenProvider) *tokenGenerator {
 // collection. `answered` is separate from `isCollection` because not knowing is
 // not the same as knowing it is an object: a caller that refuses collections
 // refuses on either, rather than downloading something it cannot describe.
+// collectionWord renders a collection verdict for a log line.
+func collectionWord(isCollection bool) string {
+	if isCollection {
+		return "collection"
+	}
+	return "object"
+}
+
 type collectionAnswer struct {
 	answered     bool
 	isCollection bool
