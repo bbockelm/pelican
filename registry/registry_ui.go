@@ -76,11 +76,12 @@ type (
 var registrationFields []registrationField // A list of available registration fields
 
 const (
-	String   registrationFieldType = "string"
-	Int      registrationFieldType = "int"
-	Boolean  registrationFieldType = "bool"
-	Enum     registrationFieldType = "enum"
-	DateTime registrationFieldType = "datetime"
+	String    registrationFieldType = "string"
+	Int       registrationFieldType = "int"
+	Boolean   registrationFieldType = "bool"
+	Enum      registrationFieldType = "enum"
+	DateTime  registrationFieldType = "datetime"
+	AuthState registrationFieldType = "auth_state"
 )
 
 func init() {
@@ -169,6 +170,13 @@ func populateRegistrationFields(prefix string, data interface{}) []registrationF
 					existing_prefix = prefix + "."
 				}
 				fields = append(fields, populateRegistrationFields(existing_prefix+"admin_metadata", server_structs.AdminMetadata{})...)
+			}
+		case reflect.Pointer:
+			// The auth state is optional (nil means none) and is edited as one
+			// structured field rather than being flattened like AdminMetadata
+			if field.Type.Elem() == reflect.TypeOf(server_structs.NamespaceAuthState{}) {
+				regField.Type = AuthState
+				fields = append(fields, regField)
 			}
 		}
 
@@ -360,6 +368,7 @@ func applyOwnerEdits(stored server_structs.Registration, edited server_structs.R
 	stored.AdminMetadata.Description = edited.AdminMetadata.Description
 	stored.AdminMetadata.Institution = edited.AdminMetadata.Institution
 	stored.AdminMetadata.SecurityContactUserID = edited.AdminMetadata.SecurityContactUserID
+	stored.AuthState = edited.AuthState
 	return stored
 }
 
@@ -439,7 +448,7 @@ func createUpdateNamespace(ctx *gin.Context, isUpdate bool) {
 	// Assign ID from path param because the request data doesn't have ID set
 	ns.ID = id
 
-	// Allow the owner of an approved registration to change its descriptive fields only
+	// Allow the owner of an approved registration to change its descriptive fields only (including auth state)
 	ownerEditOfApproved := isUpdate && !isAdmin &&
 		existingNs.AdminMetadata.Status == server_structs.RegApproved
 	if ownerEditOfApproved {
@@ -540,6 +549,15 @@ func createUpdateNamespace(ctx *gin.Context, isUpdate bool) {
 		}
 	}
 
+	// The auth state is checked for create and update, admins and owners alike,
+	// and normalized in place so the stored value is what the registry advertises
+	if err := validateAuthState(ns.Prefix, ns.AuthState); err != nil {
+		ctx.JSON(http.StatusBadRequest, server_structs.SimpleApiResp{
+			Status: server_structs.RespFailed,
+			Msg:    fmt.Sprintf("Validation for auth state failed: %v", err)})
+		return
+	}
+
 	if !isUpdate { // Create
 		// Overwrite status to Pending to filter malicious request
 		ns.AdminMetadata.Status = server_structs.RegPending
@@ -560,7 +578,24 @@ func createUpdateNamespace(ctx *gin.Context, isUpdate bool) {
 			})
 			return
 		}
-		if err := AddRegistration(&ns); err != nil {
+		// A registration that joins an existing server must come from the user who
+		// owns that server, so the logged-in user's ID is passed for the check. A
+		// registry admin can edit any registration.
+		if isAdmin {
+			err = AddRegistration(&ns)
+		} else {
+			err = AddRegistration(&ns, userId)
+		}
+		if err != nil {
+			if errors.Is(err, errNotServerOwner) {
+				log.Warningf("User %q may not add %q to the existing server %q: %v", user, ns.Prefix, ns.AdminMetadata.SiteName, err)
+				ctx.JSON(http.StatusForbidden, server_structs.SimpleApiResp{
+					Status: server_structs.RespFailed,
+					Msg: fmt.Sprintf("A server with the name %q already exists and you do not own all of its registrations. "+
+						"If it is your server, claim its unclaimed registrations with the registration link the server provides, "+
+						"or ask a registry admin to add this one. Otherwise, choose a different server name.", ns.AdminMetadata.SiteName)})
+				return
+			}
 			log.Errorf("Failed to insert namespace with id %d. %v", ns.ID, err)
 			ctx.JSON(http.StatusInternalServerError, server_structs.SimpleApiResp{
 				Status: server_structs.RespFailed,

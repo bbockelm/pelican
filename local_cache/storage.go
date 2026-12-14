@@ -738,7 +738,7 @@ func (sm *StorageManager) RegisterTierTargets(ctx context.Context, configs []Tie
 	claimedUUIDs := make(map[string]string, len(configs))
 	for i := range configs {
 		cfg := configs[i]
-		if !strings.EqualFold(cfg.TransportScheme(), "https") {
+		if scheme := strings.ToLower(cfg.TransportScheme()); scheme != "https" && scheme != tierFileScheme {
 			log.Warnf("Cache tiering target %s is configured over %s: object data and pre-signed URLs "+
 				"will cross the network in cleartext", cfg.DisplayURL(), cfg.TransportScheme())
 		}
@@ -820,8 +820,24 @@ func (sm *StorageManager) RegisterTierTargets(ctx context.Context, configs []Tie
 		// check, run with each liveness probe, succeeds.
 		_ = target.checkRedirect(ctx)
 		result[id] = cfg
+		if target.names != nil {
+			// A names view's bare names must follow the latest version
+			// as soon as the cache learns of one.
+			sm.db.ObserveLatestETag(sm.onLatestETagChanged)
+		}
 	}
 	return result, nil
+}
+
+// tiersAllObjects reports whether some tiering target takes every object,
+// whatever its size (TierTargetConfig.AllObjects).
+func (sm *StorageManager) tiersAllObjects() bool {
+	for _, target := range sm.tierTargets {
+		if target.cfg.AllObjects {
+			return true
+		}
+	}
+	return false
 }
 
 // IsTiered reports whether the given storage ID is a remote tiering target.
@@ -833,6 +849,14 @@ func (sm *StorageManager) IsTiered(id StorageID) bool {
 // getTierTarget returns the tiering target for a storage ID, or nil.
 func (sm *StorageManager) getTierTarget(id StorageID) *tierTarget {
 	return sm.tierTargets[id]
+}
+
+// SuppressCacheMetrics stops the storage manager from updating the
+// pelican_cache_* metrics it would otherwise count (the write fence's
+// refusals), for a store that is not a cache's, such as pstore.  Call it
+// before the storage manager is used.
+func (sm *StorageManager) SuppressCacheMetrics() {
+	sm.fences.uncounted.Store(true)
 }
 
 // Close stops TTL cache eviction goroutines and releases cached resources,
@@ -1182,6 +1206,11 @@ func (sm *StorageManager) DirIDs() []StorageID {
 func (sm *StorageManager) StoreInline(ctx context.Context, instanceHash InstanceHash, meta *CacheMetadata, data []byte) (err error) {
 	// A creation: see instanceFences.create.
 	sm.fences.create(instanceHash, func() { err = sm.storeInline(ctx, instanceHash, meta, data) })
+	// Only a target that takes every object takes an inline one, so the
+	// uploader hears of inline objects only when there is such a target.
+	if err == nil && sm.onObjectComplete != nil && sm.tiersAllObjects() {
+		sm.onObjectComplete(instanceHash)
+	}
 	return err
 }
 
@@ -1584,7 +1613,7 @@ func (sm *StorageManager) writeBlocksThrough(fence *writeFence, instanceHash Ins
 	}
 
 	completed := false
-	if !fence.write(func() {
+	if !fence.write(fencedBlocks, func() {
 		if err = sm.writeBlocks(instanceHash, meta, encryptor, startOffset, data); err == nil {
 			completed = sm.checkAndMarkComplete(instanceHash, meta)
 		}
@@ -2344,6 +2373,9 @@ func (sm *StorageManager) deleteExcludedIf(instanceHash InstanceHash, release fu
 	release(true)
 
 	if target != nil {
+		// Withdraw the object's names before the object, so that no link is
+		// left leading to a file that is gone.
+		sm.unpublishTierName(target, instanceHash, meta.SourceURL, meta.ETag)
 		delCtx, delCancel := context.WithTimeout(context.Background(), tierSweepOpTimeout)
 		err := target.deleteObject(delCtx, instanceHash)
 		delCancel()
@@ -2494,6 +2526,7 @@ func (sm *StorageManager) EvictByLRU(storageID StorageID, namespaceID NamespaceI
 		// Delete a tiered object's remote copy; its local files, if any,
 		// went above.
 		if target := sm.getTierTarget(obj.storageID); target != nil {
+			sm.unpublishTierName(target, obj.instanceHash, obj.sourceURL, obj.etag)
 			delCtx, delCancel := context.WithTimeout(context.Background(), tierSweepOpTimeout)
 			err := target.deleteObject(delCtx, obj.instanceHash)
 			delCancel()
@@ -2946,7 +2979,7 @@ func (sm *StorageManager) newBlockWriterIn(fence *writeFence, instanceHash Insta
 		return nil, errors.Errorf("invalid instance hash %q", instanceHash)
 	}
 	var file *os.File
-	if !fence.write(func() {
+	if !fence.write(fencedFile, func() {
 		file, err = os.OpenFile(objectPath, os.O_RDWR|os.O_CREATE, 0600)
 		if errors.Is(err, os.ErrNotExist) {
 			if mkdirErr := os.MkdirAll(filepath.Dir(objectPath), 0750); mkdirErr != nil {
@@ -3125,7 +3158,7 @@ func (bw *BlockWriter) flushWriteBatch() error {
 	// reports no error; the instance it was writing is gone.
 	endBlock := bw.batchStart + bw.batchCount - 1
 	var err error
-	written := bw.fence.write(func() {
+	written := bw.fence.write(fencedBlocks, func() {
 		if _, err = bw.file.File().WriteAt(bw.writeBatch, BlockOffset(bw.batchStart)); err != nil {
 			err = errors.Wrapf(err, "failed to write blocks %d–%d", bw.batchStart, endBlock)
 			return
@@ -3221,7 +3254,7 @@ func (bw *BlockWriter) Close() error {
 	// write fence: once the instance has been deleted, the descriptor is of
 	// a deleted file, and cached it would be found by a new instance under
 	// the same hash, every read of which would then fail.
-	bw.fence.write(func() {
+	bw.fence.write(fencedFile, func() {
 		if bw.totalBlocks > 0 {
 			actualSize := CalculateFileSize(bw.meta.ContentLength)
 			if err := bw.file.File().Truncate(actualSize); err != nil {
@@ -3247,7 +3280,7 @@ func (bw *BlockWriter) mergeMetadata(meta *CacheMetadata) error {
 	fence := bw.fence.clone()
 	defer fence.leave()
 	var err error
-	fence.write(func() { err = bw.sm.db.MergeMetadata(bw.instanceHash, meta) })
+	fence.write(fencedMetadata, func() { err = bw.sm.db.MergeMetadata(bw.instanceHash, meta) })
 	return err
 }
 
@@ -3262,7 +3295,7 @@ func (bw *BlockWriter) completeIfWhole() {
 		return // see flushWriteBatch
 	}
 	completed := false
-	bw.fence.write(func() {
+	bw.fence.write(fencedCompletion, func() {
 		downloadedCount, err := bw.sm.db.GetDownloadedBlockCount(bw.instanceHash)
 		if err != nil || uint32(downloadedCount) != bw.totalBlocks {
 			return

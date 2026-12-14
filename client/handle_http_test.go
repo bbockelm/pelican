@@ -54,6 +54,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 	"golang.org/x/net/webdav"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/pelicanplatform/pelican/config"
 	"github.com/pelicanplatform/pelican/error_codes"
@@ -643,6 +644,54 @@ func TestTrailerError(t *testing.T) {
 	assert.Equal(t, "Transfer", pe.ErrorType(), "Should be Transfer error type")
 	// Check the underlying error message
 	assert.Contains(t, pe.Unwrap().Error(), "download error after server response started: Unable to read test.txt; input/output error")
+	// The trailer's failure is typed, so a caller can tell it from others.
+	var statusErr *TransferStatusError
+	require.True(t, errors.As(err, &statusErr), "a trailer failure must be a TransferStatusError")
+	assert.Equal(t, 500, statusErr.Code)
+}
+
+// TestTrailerTimeoutError checks the trailer an upstream cache sends when it
+// timed out reading from its origin: it is a retryable timeout, and typed as
+// a failure the server reported, like any other trailer failure.
+func TestTrailerTimeoutError(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+	ctx, _, _ := test_utils.TestContext(context.Background(), t)
+
+	svr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Trailer", "X-Transfer-Status")
+		w.Header().Set("X-Transfer-Status", "500: Unable to read test.txt; sTREAM ioctl timeout")
+
+		chunkedWriter := httputil.NewChunkedWriter(w)
+		defer chunkedWriter.Close()
+
+		_, err := chunkedWriter.Write([]byte("Test data"))
+		if err != nil {
+			t.Errorf("Error writing to chunked writer: %v", err)
+		}
+	}))
+	defer svr.Close()
+
+	transfers := generateTransferDetails(svr.URL, transferDetailsOptions{false, ""})
+	require.NotEmpty(t, transfers)
+
+	fname := filepath.Join(t.TempDir(), "test.txt")
+	writer, err := os.OpenFile(fname, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o644)
+	require.NoError(t, err)
+	defer writer.Close()
+
+	_, _, _, _, _, err = downloadHTTP(ctx, nil, nil, transfers[0], fname, writer, 0, -1, -1, "", "", nil, nil)
+	require.Error(t, err)
+
+	var pe *error_codes.PelicanError
+	require.True(t, errors.As(err, &pe), "Error should be wrapped in PelicanError")
+	assert.Equal(t, "Transfer.TimedOut", pe.ErrorType())
+	assert.True(t, IsRetryable(err), "a cache's timeout reading from its origin must be retryable")
+	assert.ErrorIs(t, err, CacheTimedOutReadingFromOrigin)
+	assert.Equal(t, CacheTimedOutReadingFromOrigin.Error(), pe.Unwrap().Error())
+
+	var statusErr *TransferStatusError
+	require.True(t, errors.As(err, &statusErr), "a trailer failure must be a TransferStatusError")
+	assert.Equal(t, 500, statusErr.Code)
 }
 
 func TestUploadZeroLengthFile(t *testing.T) {
@@ -2900,6 +2949,45 @@ func TestNewTransferEngine(t *testing.T) {
 	})
 }
 
+// Clients are made and shut down from several goroutines at once.
+// Run with -race: runMux reads the engine's client maps as each client
+// closes, while NewClient writes to them.
+func TestNewClientWhileClientsClose(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+	server_utils.ResetTestState()
+	defer server_utils.ResetTestState()
+	require.NoError(t, config.InitClient())
+
+	const (
+		goroutines          = 16
+		clientsPerGoroutine = 200
+	)
+
+	ctx, cancel, _ := test_utils.TestContext(context.Background(), t)
+	defer cancel()
+
+	te, err := NewTransferEngine(ctx)
+	require.NoError(t, err)
+
+	var egrp errgroup.Group
+	for range goroutines {
+		egrp.Go(func() error {
+			for range clientsPerGoroutine {
+				tc, err := te.NewClient()
+				if err != nil {
+					return err
+				}
+				if _, err := tc.Shutdown(); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	}
+	require.NoError(t, egrp.Wait())
+	require.NoError(t, te.Shutdown())
+}
+
 func TestListHttp(t *testing.T) {
 	t.Cleanup(test_utils.SetupTestLogging(t))
 	// The collections server's name fails to resolve, without a real resolver
@@ -4702,6 +4790,43 @@ func TestDownloadHTTPByteRange(t *testing.T) {
 	readBack, err := os.ReadFile(fname)
 	require.NoError(t, err)
 	assert.Equal(t, fullBody[:rangeEnd+1], readBack, "downloaded content should match the requested range")
+}
+
+// TestDownloadHTTPByteRangeFromMiddle: a range that does not start at the
+// object's first byte lands in a fresh file holding just the range, and the
+// on-disk size check expects that -- not the object up to the range's end.
+func TestDownloadHTTPByteRangeFromMiddle(t *testing.T) {
+	t.Cleanup(test_utils.SetupTestLogging(t))
+	test_utils.InitClient(t, map[param.Param]any{})
+	ctx, _, _ := test_utils.TestContext(context.Background(), t)
+
+	fullBody := []byte("0123456789ABCDEFGHIJ")
+	start, end := int64(5), int64(8)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, fmt.Sprintf("bytes=%d-%d", start, end), r.Header.Get("Range"))
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", end-start+1))
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(fullBody)))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(fullBody[start : end+1])
+	}))
+	defer server.Close()
+
+	serverURL, err := url.Parse(server.URL)
+	require.NoError(t, err)
+	fname := filepath.Join(t.TempDir(), "test.txt")
+	writer, err := os.OpenFile(fname, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o644)
+	require.NoError(t, err)
+	defer writer.Close()
+
+	downloaded, _, _, _, _, err := downloadHTTP(ctx, nil, nil,
+		transferAttemptDetails{Url: serverURL, Proxy: false},
+		fname, writer, start, end, -1, "", "", nil, nil,
+	)
+	require.NoError(t, err)
+	assert.Equal(t, end-start+1, downloaded)
+	readBack, err := os.ReadFile(fname)
+	require.NoError(t, err)
+	assert.Equal(t, fullBody[start:end+1], readBack)
 }
 
 // TestDownloadHTTPResume verifies that downloadHTTP sends a Range header

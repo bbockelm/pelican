@@ -58,7 +58,6 @@ func validateRegistrationOwner(id string) error {
 
 // This file has all custom validator logic for registry struct
 // data validation besides the ones already included in validator package
-
 func validatePrefix(nspath string) (string, error) {
 	if len(nspath) == 0 {
 		return "", errors.New("Path prefix may not be empty")
@@ -75,19 +74,15 @@ func validatePrefix(nspath string) (string, error) {
 		return "", errors.New("Cannot register a prefix starting with '/view'")
 	} else if components[0] == "pelican" {
 		return "", errors.New("Cannot register a prefix starting with '/pelican'")
+	} else if components[0] == "namespaces" {
+		// The registry's own listings live under /api/v1.0/registry/namespaces
+		// (getAdvertisedNamespacesHandler), and wildcardHandler resolves those
+		// before it looks a prefix up, so a registration there would be shadowed
+		return "", errors.New("Cannot register a prefix starting with '/namespaces'")
 	}
-	result := ""
-	for _, component := range components {
-		if len(component) == 0 {
-			continue // This can remove the trailing '/' in nspath
-		} else if component == "." {
-			return "", errors.New("Path component cannot be '.'")
-		} else if component == ".." {
-			return "", errors.New("Path component cannot be '..'")
-		} else if component[0] == '.' {
-			return "", errors.New("Path component cannot begin with a '.'")
-		}
-		result += "/" + component
+	result, err := joinPathComponents(components)
+	if err != nil {
+		return "", err
 	}
 	if result == "/" || len(result) == 0 {
 		return "", errors.New("Cannot register the prefix '/'")
@@ -111,6 +106,27 @@ func validatePrefix(nspath string) (string, error) {
 		}
 	}
 
+	return result, nil
+}
+
+// joinPathComponents rebuilds a path from the components between its slashes,
+// dropping empty ones (a trailing or doubled '/') and refusing '.', '..' and
+// hidden components. A prefix, a base path and a restricted path are all
+// cleaned this way.
+func joinPathComponents(components []string) (string, error) {
+	result := ""
+	for _, component := range components {
+		if len(component) == 0 {
+			continue // This can remove the trailing '/' in nspath
+		} else if component == "." {
+			return "", errors.New("Path component cannot be '.'")
+		} else if component == ".." {
+			return "", errors.New("Path component cannot be '..'")
+		} else if component[0] == '.' {
+			return "", errors.New("Path component cannot begin with a '.'")
+		}
+		result += "/" + component
+	}
 	return result, nil
 }
 
@@ -346,4 +362,131 @@ func validateCustomFields(customFields map[string]interface{}) (bool, error) {
 		}
 	}
 	return true, nil
+}
+
+// maxAuthStateBytes mirrors the CHECK constraint on registrations.auth_state
+// (database/registry_migrations/20261106120000_add_auth_state_to_registrations.sql),
+// so an oversized auth state is refused with a 400 before it reaches the database.
+const maxAuthStateBytes = 8192
+
+// validateAuthState checks the auth state submitted for the namespace
+// registered at prefix and normalizes it in place (PublicRead implies Read,
+// an all-zero tokenGeneration entry is dropped, base paths are cleaned like a
+// prefix and restricted paths like a sub-path). A nil state is valid. prefix
+// must already have passed validatePrefix.
+func validateAuthState(prefix string, st *server_structs.NamespaceAuthState) error {
+	if st == nil {
+		return nil
+	}
+	if server_structs.IsOriginNS(prefix) || server_structs.IsCacheNS(prefix) {
+		return errors.New("auth state can only be set on a namespace registration, not on an origin or cache registration")
+	}
+
+	if st.Capabilities.PublicReads {
+		st.Capabilities.Reads = true
+	}
+	// An auth state must at least serve reads
+	if !st.Capabilities.Reads {
+		return errors.New("capabilities: reads must be allowed")
+	}
+	// The state is used only while no origin for the namespace is online, and
+	// a write, or a third-party COPY, needs a live origin. A state that allowed
+	// them would be stored and never honoured, so it is refused instead.
+	if st.Capabilities.Writes {
+		return errors.New("capabilities: writes cannot be allowed; the state is used only while no origin is online, and a cache cannot take a write")
+	}
+	if st.Capabilities.Copies {
+		return errors.New("capabilities: third-party copies cannot be allowed; the state is used only while no origin is online, and a cache cannot serve a COPY")
+	}
+
+	gens := st.TokenGeneration[:0]
+	for i, gen := range st.TokenGeneration {
+		if gen == (server_structs.TokenGenResponse{}) {
+			continue
+		}
+		if gen.Strategy != server_structs.OAuthStrategy {
+			return errors.Errorf("tokenGeneration[%d]: unsupported strategy %q; only %q is supported", i, gen.Strategy, server_structs.OAuthStrategy)
+		}
+		if gen.VaultServer != "" {
+			return errors.Errorf("tokenGeneration[%d]: vaultServer must be empty; the %q strategy does not use one", i, server_structs.OAuthStrategy)
+		}
+		if _, err := server_structs.ParseIssuerUrl(gen.CredentialIssuer); err != nil {
+			return errors.Wrapf(err, "tokenGeneration[%d]", i)
+		}
+		gens = append(gens, gen)
+	}
+	st.TokenGeneration = gens
+
+	for i, iss := range st.TokenIssuer {
+		if _, err := server_structs.ParseIssuerUrl(iss.IssuerUrl); err != nil {
+			return errors.Wrapf(err, "tokenIssuer[%d]", i)
+		}
+		if len(iss.BasePaths) == 0 {
+			return errors.Errorf("tokenIssuer[%d]: issuer %s needs at least one base path", i, iss.IssuerUrl)
+		}
+		for j, bp := range iss.BasePaths {
+			cleaned, err := validatePrefix(bp)
+			if err != nil {
+				return errors.Wrapf(err, "tokenIssuer[%d].basePaths[%d]", i, j)
+			}
+			if !pathIsWithin(cleaned, prefix) {
+				return errors.Errorf("tokenIssuer[%d].basePaths[%d]: base path %q is outside the registered prefix %s", i, j, bp, prefix)
+			}
+			iss.BasePaths[j] = cleaned
+		}
+		// A restricted path is relative to each of the issuer's base paths
+		for j, rp := range iss.RestrictedPaths {
+			cleaned, err := validateRestrictedPath(rp)
+			if err != nil {
+				return errors.Wrapf(err, "tokenIssuer[%d].restrictedPaths[%d]", i, j)
+			}
+			iss.RestrictedPaths[j] = cleaned
+		}
+	}
+
+	// Reads that need a token (Reads without PublicReads) need an issuer whose
+	// tokens the caches can accept, the rule an origin applies to its exports
+	// (handleIssuersIfNeeded in server_utils/origin.go). An origin without one
+	// falls back to its own issuer; a registration has nothing to fall back on.
+	if !st.Capabilities.PublicReads && len(st.TokenIssuer) == 0 {
+		return errors.New("the namespace requires a token to read, so the state needs at least one token issuer")
+	}
+
+	serialized, err := json.Marshal(st)
+	if err != nil {
+		return errors.Wrap(err, "failed to serialize the auth state")
+	}
+	if len(serialized) > maxAuthStateBytes {
+		return errors.Errorf("auth state is %d bytes when serialized; the limit is %d", len(serialized), maxAuthStateBytes)
+	}
+	return nil
+}
+
+// validateRestrictedPath cleans a token issuer's restricted path, which caches
+// append to each of the issuer's base paths. It must start with '/', and '/'
+// alone is refused because it would restrict nothing.
+func validateRestrictedPath(rp string) (string, error) {
+	if len(rp) == 0 {
+		return "", errors.New("restricted path may not be empty")
+	}
+	if rp[0] != '/' {
+		return "", errors.New("restricted path must start with '/'; it is relative to each base path of the issuer")
+	}
+	result, err := joinPathComponents(strings.Split(rp, "/")[1:])
+	if err != nil {
+		return "", err
+	}
+	if result == "" {
+		return "", errors.New("restricted path '/' restricts nothing; leave the list empty instead")
+	}
+	return result, nil
+}
+
+// pathIsWithin reports whether the normalized absolute path p equals root or
+// lies under it as a whole path component, so /foobar is not within /foo.
+func pathIsWithin(p, root string) bool {
+	if root == "/" {
+		return true
+	}
+	return p == root || strings.HasPrefix(p, root+"/")
 }

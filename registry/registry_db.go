@@ -39,11 +39,12 @@ import (
 )
 
 type NamespaceWOPubkey struct {
-	ID            int                          `json:"id"`
-	Prefix        string                       `json:"prefix"`
-	Pubkey        string                       `json:"-"` // Don't include pubkey in this case
-	Identity      string                       `json:"identity"`
-	AdminMetadata server_structs.AdminMetadata `json:"admin_metadata"`
+	ID            int                                `json:"id"`
+	Prefix        string                             `json:"prefix"`
+	Pubkey        string                             `json:"-"` // Don't include pubkey in this case
+	Identity      string                             `json:"identity"`
+	AdminMetadata server_structs.AdminMetadata       `json:"admin_metadata"`
+	AuthState     *server_structs.NamespaceAuthState `json:"auth_state"`
 }
 
 type Topology struct {
@@ -203,6 +204,10 @@ var errRegistrationNotFound = errors.New("registration not found in database")
 // errRegistrationModified reports that the stored row changed between the
 // caller's read and its write. Handlers map it to a 409.
 var errRegistrationModified = errors.New("registration modified since it was read")
+
+// errNotServerOwner reports that a new registration asked to join an existing
+// server, but cannot prove the ownership.
+var errNotServerOwner = errors.New("the existing server is not owned by the requester")
 
 // claimRegistration atomically binds an unowned registration to owner (a
 // Pelican user ID).
@@ -553,6 +558,37 @@ func getAllowedPrefixesForCaches() (map[string][]string, error) {
 	return allowedPrefixesForCachesMap, nil
 }
 
+// getAdvertisedNamespaceAds returns a NamespaceAd for every approved namespace
+// registration that carries an auth state, in prefix order.
+func getAdvertisedNamespaceAds() ([]server_structs.NamespaceAd, error) {
+	var registrations []server_structs.Registration
+	err := database.ServerDatabase.
+		Where("auth_state IS NOT NULL").
+		Order("prefix ASC").
+		Find(&registrations).Error
+	if err != nil {
+		return nil, errors.Wrap(err, "failed to query the registrations with an auth state")
+	}
+
+	ads := make([]server_structs.NamespaceAd, 0, len(registrations))
+	for _, reg := range registrations {
+		if reg.AdminMetadata.Status != server_structs.RegApproved {
+			continue
+		}
+		if server_structs.IsOriginNS(reg.Prefix) || server_structs.IsCacheNS(reg.Prefix) {
+			continue
+		}
+		ad, err := reg.AuthState.ToNamespaceAd(reg.Prefix)
+		// one bad row does not take every other namespace out of the federation
+		if err != nil {
+			log.Warningf("Not advertising namespace %s from Registry: its stored auth state is invalid: %v", reg.Prefix, err)
+			continue
+		}
+		ads = append(ads, ad)
+	}
+	return ads, nil
+}
+
 // Get a collection of registrations by filtering against various non-default registration fields
 // excluding Registration.ID, Registration.Identity, Registration.Pubkey, and various dates
 //
@@ -560,7 +596,7 @@ func getAllowedPrefixesForCaches() (map[string][]string, error) {
 // the string will be matched using `strings.Contains`. This is too mimic a SQL style `like` match.
 // The rest of the AdminMetadata fields is matched by `==`
 func getRegistrationsByFilter(filterNs server_structs.Registration, pType prefixType, legacy bool) ([]server_structs.Registration, error) {
-	query := `SELECT id, prefix, pubkey, identity, admin_metadata FROM registrations WHERE 1=1 `
+	query := `SELECT id, prefix, pubkey, identity, admin_metadata, auth_state FROM registrations WHERE 1=1 `
 	queryArgs := []interface{}{}
 	if pType == prefixForCache {
 		// Refer to the cache prefix name in cmd/cache_serve
@@ -647,7 +683,17 @@ func getRegistrationsByFilter(filterNs server_structs.Registration, pType prefix
 	return registrationsOut, nil
 }
 
-func AddRegistration(ns *server_structs.Registration) error {
+// AddRegistration saves a new registration and, for an origin or cache prefix,
+// its server and service rows.
+func AddRegistration(ns *server_structs.Registration, requester ...string) error {
+	// requester is optional and takes at most one value: the ID of the user asking
+	// for the registration. When it is given, the registration may join an existing
+	// server only if that user owns every origin/cache already on the server.
+	// Otherwise nothing is written and the error wraps errNotServerOwner. An empty
+	// ID never passes. When it is left out, ownership is not checked here.
+	if len(requester) > 1 {
+		return errors.New("at most one requester may be given")
+	}
 	if ns.AdminMetadata.SiteName == "" {
 		return errors.New("Site Name is required")
 	}
@@ -749,6 +795,11 @@ func AddRegistration(ns *server_structs.Registration) error {
 				if !compareJwks(existingPubkeySet, inputPubkeySet) {
 					return errors.Errorf("A server with the name %q already exists. Please choose a different server name or prove you have ownership of this server.", ns.AdminMetadata.SiteName)
 				}
+				if len(requester) == 1 {
+					if err := checkServerOwner(tx, existingServer, requester[0]); err != nil {
+						return err
+					}
+				}
 				if isOrigin {
 					existingServer.IsOrigin = true
 				}
@@ -775,6 +826,27 @@ func AddRegistration(ns *server_structs.Registration) error {
 
 		return nil
 	})
+}
+
+// checkServerOwner returns nil only if userID owns every service on server.
+func checkServerOwner(tx *gorm.DB, server server_structs.Server, userID string) error {
+	if userID == "" {
+		return errors.Wrapf(errNotServerOwner, "no user ID to compare with the owner of server %q", server.Name)
+	}
+	var services []server_structs.Service
+	if err := tx.Where("server_id = ?", server.ID).Preload("Registration").Find(&services).Error; err != nil {
+		return errors.Wrapf(err, "failed to get the registrations of server: %s", server.Name)
+	}
+	for _, service := range services {
+		owner := service.Registration.AdminMetadata.UserID
+		if owner == "" {
+			return errors.Wrapf(errNotServerOwner, "registration %s of server %q is unclaimed", service.Registration.Prefix, server.Name)
+		}
+		if owner != userID {
+			return errors.Wrapf(errNotServerOwner, "registration %s of server %q belongs to another user", service.Registration.Prefix, server.Name)
+		}
+	}
+	return nil
 }
 
 // updateServerLastSeen sets servers.last_seen = now (UTC). Called from getServerByPrefixHandler
